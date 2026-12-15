@@ -1,0 +1,14 @@
+{
+  "name": "Gentle Roads",
+  "short_name": "Gentle Roads",
+  "description": "Route planner for the UK that avoids steep hills. Works offline once installed.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#faf8f3",
+  "theme_color": "#16803c",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

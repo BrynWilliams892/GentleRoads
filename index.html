@@ -71,6 +71,8 @@ details{margin-top:10px}summary{cursor:pointer;font-weight:600;font-size:15px;pa
 .legend i{display:inline-block;width:18px;height:5px;border-radius:3px;margin-right:5px;vertical-align:middle}
 .acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
 .acts a,.acts button{font-size:14.5px;text-decoration:none;color:#1f2421;border:1.5px solid #bdb7a8;border-radius:9px;padding:8px 11px;background:#fff}
+.acts #parts{flex-basis:100%;background:#eef4fc;border:1px solid #b5cdec;border-radius:10px;padding:10px 12px;font-size:14.5px;line-height:1.35}
+#parts p{margin:4px 0 8px;color:#444;font-size:13.5px}#partsList{display:flex;flex-direction:column;gap:7px}#partsList a{display:block;padding:10px 11px}
 .acts small{flex-basis:100%;color:#666;font-size:12.5px;line-height:1.35}
 #steps{padding-left:26px;margin:6px 0}
 #steps li{padding:8px 4px;border-bottom:1px solid #e6e2d7;cursor:pointer;line-height:1.35;font-size:15px}
@@ -158,6 +160,7 @@ footer{margin-top:26px;font-size:12px;color:#6b6f68;line-height:1.45}
       <button id="gpx" type="button">⬇ Save for sat nav (GPX)</button>
       <a id="gmaps" target="_blank" rel="noopener">Open in Google Maps ↗</a>
       <small><b id="gmapsLeft"></b>Google Maps needs internet. The link includes your stops and a few extra points to hold it to this route, but it can still choose its own way between them, so check it has not put a steep hill back in. Use the Google Maps app if you can: a phone’s web browser may keep only three of the points.</small>
+      <div id="parts" hidden><b>For a closer match, go in parts</b><p id="partsWhy"></p><div id="partsList"></div></div>
     </div>
     <h2>Directions</h2>
     <ol id="steps"></ol>
@@ -510,8 +513,11 @@ function analyse(r, opts) {
 // legs where leaving r would bring in a steep hill or a clean air zone. The user's own stops are always included.
 // Returns a stepper: call step() until it returns false, then read points() ({x, y, stop?} in travel order).
 const QUICK = { hills: false, down: true, noMotorway: false, noLanes: false, noFerry: true, noCaz: false };
-// Its idea of road speeds will differ from ours, so spare points guard against it favouring main roads, then minor ones.
-const FAVOUR = [null, c => c <= 2 ? 0.85 : 1, c => c >= 3 && c <= 5 ? 0.85 : 1];
+// Its idea of road speeds will differ from ours, so further points guard against it favouring main roads, then minor
+// ones, then against several guesses that make each road up to 18% faster or slower.
+const mix = h => { h = Math.imul(h ^ h >>> 16, 0x85EBCA6B); h = Math.imul(h ^ h >>> 13, 0xC2B2AE35); return (h ^ h >>> 16) >>> 0; };
+const guess = k => e => 0.82 + 0.36 * mix((D.ERef[e] || 1e5 + D.EName[e]) * 8 + k) / 4294967296; // the same for all of one road
+const FAVOUR = [null, e => D.ECls[e] <= 2 ? 0.85 : 1, e => D.ECls[e] >= 3 && D.ECls[e] <= 5 ? 0.85 : 1, guess(1), guess(2), guess(3), guess(4)];
 function linkPoints(r, stops, opts, max) {
   const { EO, VX, VY, VZ, VL, ELen, ECls, EFl } = D; const n = r.x.length;
   const onR = new Set(r.e), zonesR = new Set(r.zones.map(z => z.k));
@@ -540,9 +546,10 @@ function linkPoints(r, stops, opts, max) {
   let legs = null, round = 0, stale = false; const ends = [0, ...r.legEnds];
   const free = Math.max(0, max - (stops.length - 2)); let used = 0;
   return {
+    ready: () => !!legs && (used >= free || round > 2), // the points that matter most are in place
     step() {
       computeCosts(QUICK); const f = FAVOUR[round];
-      if (f) for (let e = 0; e < D.NE; e++) { const m = f(ECls[e]); D.costF[e] *= m; D.costB[e] *= m; }
+      if (f) for (let e = 0; e < D.NE; e++) { const m = f(e); D.costF[e] *= m; D.costB[e] *= m; }
       if (!legs) { legs = r.snaps.slice(1).map((T, k) => leg(r.snaps[k], T, ends[k], ends[k + 1])); return used < free; }
       if (stale) { legs = legs.map(L => leg(L.S, L.T, L.i0, L.i1)); stale = false; }
       let w = null; for (const L of legs) if (L.mid >= 0 && (!round || L.bad) && (!w || L.bad > w.bad || (L.bad === w.bad && L.gap > w.gap))) w = L;
@@ -552,10 +559,45 @@ function linkPoints(r, stops, opts, max) {
     },
     points() {
       const o = []; let s = 1; if (!legs) return stops.slice(1, -1).map(p => ({ x: p.x, y: p.y, stop: true }));
-      for (const L of legs.slice(0, -1)) { if (L.T === r.snaps[s]) { o.push({ x: stops[s].x, y: stops[s].y, stop: true }); s++; } else o.push({ x: L.T.x, y: L.T.y, i: L.i1 }); }
+      for (const L of legs.slice(0, -1)) { if (L.T === r.snaps[s]) { o.push({ x: stops[s].x, y: stops[s].y, i: L.i1, stop: true, label: stops[s].label }); s++; } else o.push({ x: L.T.x, y: L.T.y, i: L.i1 }); }
       return o;
     }
   };
+}
+// Split a route into the fewest parts that each need at most max points between their ends. Parts meet at one of the
+// user's own stops, or where the route passes through a town or village, so that there is somewhere to pull in.
+// pts comes from linkPoints. Returns [{from, to, pts}], ends as {x, y, i, label}, or null if there is no sensible split.
+function splitRoute(r, pts, start, end, max, anywhere) {
+  const { ECls, EFl } = D; const n = r.x.length; const cand = [];
+  for (const p of pts) if (p.stop) cand.push({ x: p.x, y: p.y, i: p.i, label: p.label, cost: 0 });
+  const best = new Map(); let last = -1e9; // the best point of the route in each place it passes through
+  for (let i = 1; i < n - 1; i++) {
+    const e = r.e[i], c = ECls[e]; if (r.dist[i] - last < 100 || c === 0 || c === 6 || EFl[e] & 5) continue; last = r.dist[i];
+    const p = nearestPlace(r.x[i], r.y[i], 1200); if (!p) continue; const d = Math.hypot((p.x - r.x[i]) * kxAt(p.y), (p.y - r.y[i]) * KY); if (d > 800) continue;
+    const cost = 1 + [2, 0, 0.5][p.r] + d / 800 + (c === 1 ? 1 : 0) + (EFl[e] & 2 ? 2 : 0); const b = best.get(p);
+    if (!b || cost < b.cost) best.set(p, { x: r.x[i], y: r.y[i], i, label: p.n, cost });
+  }
+  if (anywhere) for (let i = 1, at = -1e9; i < n - 1; i++) { // no town in the right place: any ordinary road will do
+    const e = r.e[i]; if (r.dist[i] - at < 2000 || ECls[e] < 2 || ECls[e] === 6 || EFl[e] & 5) continue; at = r.dist[i];
+    const p = nearestPlace(r.x[i], r.y[i], 15000); cand.push({ x: r.x[i], y: r.y[i], i, label: (roadLabel(e) || 'the road') + (p ? ' near ' + p.n : ''), cost: 6 });
+  }
+  cand.push(...best.values()); cand.sort((a, b) => a.i - b.i);
+  const nodes = [Object.assign({ i: 0, cost: 0 }, start), ...cand, Object.assign({ i: n - 1, cost: 0 }, end)], N = nodes.length;
+  const upTo = nodes.map(q => pts.filter(p => p.i <= q.i).length), before = nodes.map(q => pts.filter(p => p.i < q.i).length);
+  let row = nodes.map((_, k) => k ? Infinity : 0); const from = [];
+  for (let parts = 1; parts <= 8; parts++) { // cheapest way to reach each node in exactly this many parts, nudged towards even lengths
+    const next = new Array(N).fill(Infinity), f = new Array(N).fill(-1);
+    for (let b = 1; b < N; b++) for (let a = b - 1; a >= 0; a--) {
+      if (before[b] - upTo[a] > max) break; if (row[a] === Infinity || r.dist[nodes[b].i] - r.dist[nodes[a].i] < 3000) continue;
+      const c = row[a] + nodes[b].cost + 3 * ((r.dist[nodes[b].i] - r.dist[nodes[a].i]) / r.total) ** 2; if (c < next[b]) { next[b] = c; f[b] = a; }
+    }
+    from.push(f); row = next;
+    if (row[N - 1] < Infinity) {
+      const out = []; let b = N - 1; for (let k = parts - 1; k >= 0; k--) { const a = from[k][b]; out.unshift({ from: nodes[a], to: nodes[b], pts: pts.filter(p => p.i > nodes[a].i && p.i < nodes[b].i) }); b = a; }
+      return out;
+    }
+  }
+  return anywhere ? null : splitRoute(r, pts, start, end, max, true);
 }
 function nearestPlace(x, y, maxD) {
   const cx = Math.floor(x / 5000), cy = Math.floor(y / 5000); const kx = kxAt(y); let best = null, bd = (maxD || 8000) ** 2;
@@ -704,7 +746,7 @@ function gpx(r, name) {
   for (let i = 0; i < r.x.length; i++) s += '<trkpt lat="' + (r.y[i] / 1e5).toFixed(5) + '" lon="' + (r.x[i] / 1e5).toFixed(5) + '"><ele>' + r.z[i].toFixed(1) + '</ele></trkpt>\n';
   return s + '</trkseg></trk>\n</gpx>\n';
 }
-if (typeof module !== 'undefined' && typeof document === 'undefined') module.exports = { D, decodeData, planRoute, linkPoints, zoneAt, astar, computeCosts, legPoints, analyse, kxAt, KY, directions, searchPlaces, searchAll, searchStreets, searchPostcodes, snap, gpx, nearestPlace, roadLabel };
+if (typeof module !== 'undefined' && typeof document === 'undefined') module.exports = { D, decodeData, planRoute, linkPoints, splitRoute, zoneAt, astar, computeCosts, legPoints, analyse, kxAt, KY, directions, searchPlaces, searchAll, searchStreets, searchPostcodes, snap, gpx, nearestPlace, roadLabel };
 
 // ===== Gentle Roads UI =====
 'use strict';
@@ -1019,16 +1061,32 @@ function renderResult(r, u, same) {
   drawChart();
   mapsLink(r);
 }
-// Google Maps link: works out in small steps, so the page stays usable, which points will hold Google to this route
+// Google Maps links: works out in small steps, so the page stays usable, which points will hold Google to this route.
+// If one link cannot carry enough points, the route is also offered in parts, each with a link of its own.
 const MAX_POINTS = 9; // the most Google accepts (three in a phone's web browser)
-function mapsLink(r) {
-  const stops = state.stops.slice(), a = $('gmaps'); const lp = linkPoints(r, stops, Object.assign({}, state.opts), MAX_POINTS); let done = false;
+const MAX_ALL = 60; // points shared between all the parts
+function mapsUrl(from, to, pts) {
   const ll = p => (p.y / 1e5).toFixed(5) + ',' + (p.x / 1e5).toFixed(5);
-  const set = () => { const pts = lp.points().slice(0, MAX_POINTS); a.href = 'https://www.google.com/maps/dir/?api=1&travelmode=driving&origin=' + ll(stops[0]) + '&destination=' + ll(stops[stops.length - 1]) + (pts.length ? '&waypoints=' + encodeURIComponent(pts.map(ll).join('|')) : ''); };
-  const left = stops.length - 2 - MAX_POINTS; $('gmapsLeft').textContent = left > 0 ? 'Google Maps takes at most ' + MAX_POINTS + ' stops along the way, so your last ' + (left === 1 ? 'one is' : left + ' are') + ' left out of the link. ' : '';
-  const next = () => { if (done || state.route !== r) return; done = !lp.step(); set(); if (!done) setTimeout(next, 0); };
-  a.onclick = () => { if (state.route !== r) return; while (!done) done = !lp.step(); set(); }; // tapped early: finish first
-  set(); setTimeout(next, 50);
+  return 'https://www.google.com/maps/dir/?api=1&travelmode=driving&origin=' + ll(from) + '&destination=' + ll(to) + (pts.length ? '&waypoints=' + encodeURIComponent(pts.map(ll).join('|')) : '');
+}
+function mapsLink(r) {
+  const stops = state.stops.slice(), start = stops[0], end = stops[stops.length - 1], a = $('gmaps'), box = $('parts');
+  const lp = linkPoints(r, stops, Object.assign({}, state.opts), MAX_ALL); let done = false, one = null;
+  const work = () => {
+    done = !lp.step(); if (one) return; const pts = lp.points();
+    a.href = mapsUrl(start, end, pts.slice(0, MAX_POINTS)); if (pts.length >= MAX_POINTS) one = pts; // the first nine found matter most
+  };
+  const left = stops.length - 2 - MAX_POINTS; $('gmapsLeft').textContent = left > 0 ? 'Google Maps takes at most ' + MAX_POINTS + ' stops along the way, so your last ' + (left === 1 ? 'one is' : left + ' are') + ' left out of this link. ' : '';
+  const next = () => { if (state.route !== r) return; if (!done) { work(); setTimeout(next, 0); } else showParts(); };
+  const showParts = () => {
+    const pts = lp.points(); const parts = pts.length > MAX_POINTS ? splitRoute(r, pts, start, end, MAX_POINTS) : null; if (!parts) return;
+    $('partsWhy').textContent = 'Google Maps allows ' + MAX_POINTS + ' points in a link, which is not enough to hold it closely to this whole route. These links split the trip into ' + parts.length + ' parts with their own points. Park up at the end of each part before you open the next.';
+    const list = $('partsList'); list.innerHTML = '';
+    parts.forEach((q, k) => { const l = document.createElement('a'); l.target = '_blank'; l.rel = 'noopener'; l.href = mapsUrl(q.from, q.to, q.pts); l.innerHTML = '<b>Part ' + (k + 1) + '</b>: ' + esc(q.from.label) + ' to ' + esc(q.to.label) + ', ' + fmtMi(r.dist[q.to.i] - r.dist[q.from.i]) + ' miles ↗'; list.append(l); });
+    box.hidden = false;
+  };
+  a.onclick = () => { if (state.route === r) while (!done && !one && !lp.ready()) work(); }; // tapped early: get the main points in first
+  box.hidden = true; a.href = mapsUrl(start, end, stops.slice(1, -1).slice(0, MAX_POINTS)); setTimeout(next, 50);
 }
 function scrollMap() { if (window.innerWidth < 860) $('mapwrap').scrollIntoView({ behavior: 'smooth', block: 'start' }); }
 function drawChart() {
